@@ -144,6 +144,10 @@ const SE1: &[(&str, &[u8])] = &[
         "myanmar",
         include_bytes!("../../packs/myanmar/profile.toml"),
     ),
+    (
+        "tibetan",
+        include_bytes!("../../packs/tibetan/profile.toml"),
+    ),
 ];
 
 fn generated_layout(id: &str, profile: &[u8]) -> lipika_core::layout::Layout {
@@ -197,4 +201,14 @@ fn myanmar_medials_and_asat_can_be_typed() {
     for mark in ["ျ", "ြ", "ွ", "ှ", "်"] {
         assert!(texts.iter().any(|t| t.contains(mark)), "{mark} missing");
     }
+}
+
+#[test]
+fn tibetan_has_a_subjoined_screen_for_every_consonant() {
+    let tibetan = generated_layout("tibetan", SE1[5].1);
+    let subjoined = &tibetan.screens["subjoined"];
+    for (base, below) in [("ཀ", "ྐ"), ("ར", "ྲ"), ("ཡ", "ྱ"), ("ལ", "ླ")] {
+        assert!(subjoined.key(below).is_some(), "{base} has {below}");
+    }
+    assert!(tibetan.screens["main"].key("subjoined").is_some());
 }
