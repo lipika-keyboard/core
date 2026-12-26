@@ -165,7 +165,95 @@ fn the_screen_shows_the_forms_of_the_word() {
     typed(&mut e, "राम");
     press(&mut e, "vibhakti");
     let forms = e.state().paradigm;
-    assert_eq!(forms.len(), 24);
+    assert_eq!(forms.len(), 27);
     assert_eq!(nfc(&forms[6]), nfc("रामेण"));
     assert_eq!(nfc(&forms[21]), nfc("राम"));
+}
+
+#[test]
+fn the_extra_row_holds_the_second_forms() {
+    assert_eq!(cell("मति", 10), nfc("मत्यै"));
+    assert_eq!(cell("मति", 25), nfc("मतये"));
+    assert_eq!(cell("अहम्", 26), nfc("मे"));
+    assert_eq!(cell("राम", 25), nfc("राम"));
+}
+
+#[test]
+fn the_gender_key_cycles_masculine_neuter_feminine() {
+    assert_eq!(nfc(&after("सः", &["vibhakti", "cell-switch"])), nfc("तत्"));
+    assert_eq!(
+        nfc(&after("सः", &["vibhakti", "cell-switch", "cell-switch"])),
+        nfc("सा")
+    );
+    assert_eq!(
+        nfc(&after(
+            "सर्वः",
+            &["vibhakti", "cell-switch", "cell-switch", "cell-16"]
+        )),
+        nfc("सर्वस्याः")
+    );
+    let mut e = engine();
+    typed(&mut e, "सः");
+    press(&mut e, "vibhakti");
+    press(&mut e, "cell-switch");
+    assert_eq!(nfc(&e.state().paradigm[0]), nfc("तत्"));
+    assert_eq!(nfc(&e.state().paradigm[2]), nfc("तानि"));
+}
+
+fn verb(word: &str, lakara: &str, n: usize) -> String {
+    let tab = format!("lakara-{lakara}");
+    let key = format!("cell-{n}");
+    nfc(&after(word, &["vibhakti", "tin", &tab, &key]))
+}
+
+#[test]
+fn a_root_takes_the_form_of_the_verb_cell() {
+    assert_eq!(verb("गम्", "lat", 28), nfc("गच्छति"));
+    assert_eq!(verb("गम्", "lan", 37), nfc("अगच्छत्"));
+    assert_eq!(verb("गम्", "lot", 49), nfc("गच्छ"));
+    assert_eq!(verb("गम्", "lin", 55), nfc("गच्छेत्"));
+    assert_eq!(verb("गम्", "lrt", 64), nfc("गमिष्यति"));
+    assert_eq!(verb("लभ्", "lat", 28), nfc("लभते"));
+}
+
+#[test]
+fn irregular_verbs_and_forms_move_between_cells() {
+    assert_eq!(verb("अस्ति", "lot", 49), nfc("एधि"));
+    assert_eq!(verb("करोति", "lan", 43), nfc("अकरवम्"));
+    assert_eq!(verb("गच्छति", "lat", 34), nfc("गच्छामि"));
+    assert_eq!(
+        nfc(&after("करोति", &["vibhakti", "tin", "cell-switch"])),
+        nfc("कुरुते")
+    );
+}
+
+fn joined(text: &str) -> String {
+    nfc(&after(text, &["vibhakti", "sandhi"]))
+}
+
+#[test]
+fn the_sandhi_key_joins_the_last_two_words() {
+    assert_eq!(joined("रामः अत्र"), nfc("रामोऽत्र"));
+    assert_eq!(joined("रामः गच्छति"), nfc("रामो गच्छति"));
+    assert_eq!(joined("हरिः गच्छति"), nfc("हरिर्गच्छति"));
+    assert_eq!(joined("देव इन्द्रः"), nfc("देवेन्द्रः"));
+    assert_eq!(joined("इति आह"), nfc("इत्याह"));
+    assert_eq!(joined("तत् एव"), nfc("तदेव"));
+    assert_eq!(joined("तत् शिवः"), nfc("तच्छिवः"));
+    assert_eq!(joined("सः गच्छति"), nfc("स गच्छति"));
+    assert_eq!(joined("अहम् रामम् गच्छामि"), nfc("अहम् रामं गच्छामि"));
+}
+
+#[test]
+fn pressing_sandhi_again_splits_the_words() {
+    assert_eq!(
+        nfc(&after("रामः अत्र", &["vibhakti", "sandhi", "sandhi"])),
+        nfc("रामः अत्र")
+    );
+}
+
+#[test]
+fn words_without_a_rule_stay_apart() {
+    assert_eq!(joined("रामः कथयति"), nfc("रामः कथयति"));
+    assert_eq!(joined("राम"), nfc("राम"));
 }
