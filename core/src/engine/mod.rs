@@ -357,6 +357,9 @@ pub struct Engine {
     screen: String,
     previous: Option<String>,
     one_shot: bool,
+    word_screen: bool,
+    inflected: Option<(String, String)>,
+    marks: crate::marks::Marks,
     locked: bool,
     preview: Option<ActivePreview>,
     geometry: BTreeMap<(String, String), Geometry>,
@@ -471,6 +474,9 @@ impl Engine {
             screen: MAIN_SCREEN.to_string(),
             previous: None,
             one_shot: false,
+            word_screen: false,
+            inflected: None,
+            marks: crate::marks::Marks::load(),
             locked: false,
             preview: None,
             geometry: BTreeMap::new(),
@@ -791,6 +797,16 @@ impl Engine {
         if !picked && !searching && !converting {
             actions = self.compose_with_before(actions);
         }
+        let password = self.field.purpose == FieldPurpose::Password;
+        if typed
+            && !picked
+            && !searching
+            && !converting
+            && !password
+            && self.settings.global.smart_diacritics
+        {
+            actions = self.smart_marks(actions);
+        }
         let actions = if searching {
             self.search_input(actions)
         } else if converting {
@@ -948,6 +964,42 @@ impl Engine {
             }
         }
         (out, closed)
+    }
+
+    fn smart_marks(&self, actions: Vec<Action>) -> Vec<Action> {
+        let mut before = self.before_cursor.clone();
+        let mut out = Vec::with_capacity(actions.len());
+        for action in actions {
+            match action {
+                Action::DeleteBefore(text) => {
+                    if let Some(rest) = before.strip_suffix(text.as_str()) {
+                        before = rest.to_string();
+                    }
+                    out.push(Action::DeleteBefore(text));
+                }
+                Action::Commit(text) if text.chars().any(crate::marks::is_mark) => {
+                    let after = self.marks.apply(&before, &text);
+                    let common = before
+                        .char_indices()
+                        .zip(after.chars())
+                        .find(|((_, a), b)| a != b)
+                        .map_or_else(|| before.len().min(after.len()), |((i, _), _)| i);
+                    if common < before.len() {
+                        out.push(Action::DeleteBefore(before[common..].to_string()));
+                    }
+                    if common < after.len() {
+                        out.push(Action::Commit(after[common..].to_string()));
+                    }
+                    before = after;
+                }
+                Action::Commit(text) => {
+                    before.push_str(&text);
+                    out.push(Action::Commit(text));
+                }
+                other => out.push(other),
+            }
+        }
+        out
     }
 
     fn word_final(&self, mut actions: Vec<Action>) -> Vec<Action> {
@@ -1752,6 +1804,8 @@ impl Engine {
         self.screen = MAIN_SCREEN.to_string();
         self.previous = None;
         self.one_shot = false;
+        self.word_screen = false;
+        self.inflected = None;
         self.locked = false;
         self.preview = None;
         self.touches.clear();
