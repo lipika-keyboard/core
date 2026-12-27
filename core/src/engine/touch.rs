@@ -381,6 +381,242 @@ impl Engine {
         out
     }
 
+    fn sandhi_pair(
+        &self,
+        sandhi: &crate::sandhi::Sandhi,
+        before: &str,
+    ) -> Option<(String, String)> {
+        let second = text::current_word(before).filter(|w| before.ends_with(*w))?;
+        let rest = &before[..before.len() - second.len()];
+        let first = rest
+            .strip_suffix(' ')
+            .and_then(|r| text::current_word(r).filter(|w| r.ends_with(*w)));
+        if let Some(first) = first {
+            if let Some(joined) = sandhi.join(first, second) {
+                return Some((format!("{first} {second}"), joined));
+            }
+        }
+        let lexicon = self.lexicons.get(&self.layout().id)?;
+        let known = |w: &str| lexicon.is_known(w) || lexicon.paradigm(w, None).is_some();
+        let pair = first.map(|f| format!("{f} {second}"));
+        for whole in pair
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(second))
+        {
+            let splits: Vec<(String, String)> = sandhi
+                .splits(whole)
+                .into_iter()
+                .filter(|(a, b)| known(a) && known(b))
+                .collect();
+            let best = splits.iter().max_by_key(|(a, b)| {
+                let (fa, fb) = (lexicon.frequency(a), lexicon.frequency(b));
+                let both = u8::from(fa.is_some()) + u8::from(fb.is_some());
+                (both, fa.unwrap_or(0).min(fb.unwrap_or(0)))
+            });
+            if let Some((a, b)) = best {
+                return Some((whole.to_string(), format!("{a} {b}")));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn agreement_changes(&self) -> Option<(Vec<crate::agreement::Change>, bool)> {
+        let agreement = self.layout().inflection.agreement.as_ref()?;
+        let lexicon = self.lexicons.get(&self.layout().id)?;
+        let auto = self.after_auto_space();
+        let mut before = self.before_cursor.clone();
+        if auto {
+            before.pop();
+        }
+        let values = |w: &str| {
+            let found = lexicon.agreement_values(w);
+            if found.is_empty() {
+                lexicon.agreement_values(&w.to_lowercase())
+            } else {
+                found
+            }
+        };
+        let listed = |w: &str| {
+            lexicon
+                .agreement_listed(w)
+                .or_else(|| lexicon.agreement_listed(&w.to_lowercase()))
+        };
+        let look = crate::agreement::Lookup {
+            values: &values,
+            listed: &listed,
+        };
+        let cursor = before.len();
+        let text = format!("{before}{}", self.after_cursor);
+        let changes = match &agreement.paradigm {
+            Some(conf) => agreement
+                .clause(&text, cursor)
+                .map(|(spans, head)| {
+                    let words: Vec<String> = spans.iter().map(|s| s.text.clone()).collect();
+                    lexicon
+                        .paradigm_agreement(&words, head, conf)
+                        .into_iter()
+                        .map(|(i, text)| crate::agreement::Change {
+                            start: spans[i].start,
+                            end: spans[i].end,
+                            text,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+            None => agreement.changes(&text, cursor, &look),
+        };
+        Some((changes, auto))
+    }
+
+    pub(crate) fn agree_candidates(&self) -> Option<Vec<super::suggest::Candidate>> {
+        if !self.agree_open {
+            return None;
+        }
+        let (changes, auto) = self.agreement_changes()?;
+        if changes.is_empty() {
+            return None;
+        }
+        let before = &self.before_cursor[..self.before_cursor.len() - usize::from(auto)];
+        let text = format!("{before}{}", self.after_cursor);
+        let mut out = Vec::new();
+        let candidate = |shown: String| super::suggest::Candidate {
+            shown,
+            kind: SuggestionKind::Agreement,
+            delete: String::new(),
+            commit: String::new(),
+        };
+        if changes.len() > 1 {
+            let all: Vec<&str> = changes.iter().map(|c| c.text.as_str()).collect();
+            out.push(candidate(all.join(" · ")));
+        }
+        for c in &changes {
+            out.push(candidate(format!("{}→{}", &text[c.start..c.end], c.text)));
+        }
+        Some(out)
+    }
+
+    pub(crate) fn pick_agreement(&mut self, index: usize) -> Vec<Action> {
+        let Some((changes, auto)) = self.agreement_changes() else {
+            return Vec::new();
+        };
+        let chosen = if changes.len() > 1 && index == 0 {
+            changes
+        } else {
+            let at = if changes.len() > 1 { index - 1 } else { index };
+            changes.into_iter().nth(at).into_iter().collect()
+        };
+        let mut out = self.apply_agreement(chosen, auto);
+        out.push(Action::StateChanged);
+        out
+    }
+
+    fn apply_agreement(
+        &mut self,
+        changes: Vec<crate::agreement::Change>,
+        auto: bool,
+    ) -> Vec<Action> {
+        if changes.is_empty() {
+            return Vec::new();
+        }
+        let mut before = self.before_cursor.clone();
+        if auto {
+            before.pop();
+        }
+        let after = self.after_cursor.clone();
+        let cursor = before.len();
+        let text = format!("{before}{after}");
+        let edit = |range: std::ops::Range<usize>| -> (String, String) {
+            let mut new = String::new();
+            let mut at = range.start;
+            for c in changes
+                .iter()
+                .filter(|c| c.start >= range.start && c.end <= range.end)
+            {
+                new.push_str(&text[at..c.start]);
+                new.push_str(&c.text);
+                at = c.end;
+            }
+            new.push_str(&text[at..range.end]);
+            (text[range].to_string(), new)
+        };
+        let start = changes
+            .iter()
+            .map(|c| c.start)
+            .filter(|&s| s < cursor)
+            .min();
+        let end = changes.iter().map(|c| c.end).filter(|&e| e > cursor).max();
+        let (old_tail, new_tail) = start.map_or_else(Default::default, |s| edit(s..cursor));
+        let (old_head, new_head) = end.map_or_else(Default::default, |e| edit(cursor..e));
+        self.agree_last = Some([
+            new_tail.clone(),
+            old_tail.clone(),
+            new_head.clone(),
+            old_head.clone(),
+        ]);
+        self.rewrite(auto, &after, [old_tail, new_tail, old_head, new_head])
+    }
+
+    fn rewrite(&mut self, auto: bool, after: &str, parts: [String; 4]) -> Vec<Action> {
+        let [gone_tail, tail, gone_head, head] = parts;
+        self.preview = None;
+        self.inflected = None;
+        self.agree_applied = auto || gone_tail != tail;
+        let mut out = Vec::new();
+        if auto {
+            out.push(Action::DeleteBefore(" ".to_string()));
+            self.provisional = None;
+            self.swipe_result = None;
+        }
+        if gone_tail != tail {
+            out.push(Action::DeleteBefore(gone_tail));
+            out.push(Action::Commit(tail));
+        }
+        if gone_head != head {
+            self.after_cursor = format!("{head}{}", &after[gone_head.len()..]);
+            out.push(Action::ReplaceAfter {
+                gone: gone_head,
+                text: head,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn agree(&mut self) -> Vec<Action> {
+        if self.layout().inflection.agreement.is_none() {
+            return Vec::new();
+        }
+        if self.agree_open {
+            self.agree_open = false;
+            if let Some((changes, auto)) = self.agreement_changes() {
+                if !changes.is_empty() {
+                    return self.apply_agreement(changes, auto);
+                }
+            }
+        }
+        let auto = self.after_auto_space();
+        let mut before = self.before_cursor.clone();
+        if auto {
+            before.pop();
+        }
+        let after = self.after_cursor.clone();
+        let last = self.agree_last.take();
+        if let Some([new_tail, old_tail, new_head, old_head]) =
+            last.filter(|[new_tail, _, new_head, _]| {
+                before.ends_with(new_tail.as_str()) && after.starts_with(new_head.as_str())
+            })
+        {
+            return self.rewrite(auto, &after, [new_tail, old_tail, new_head, old_head]);
+        }
+        match self.agreement_changes() {
+            Some((changes, _)) if !changes.is_empty() => {
+                self.agree_open = true;
+                vec![Action::StateChanged]
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn sandhi_join(&mut self) -> Vec<Action> {
         let Some(sandhi) = self.layout().inflection.sandhi.clone() else {
             return Vec::new();
@@ -394,23 +630,11 @@ impl Engine {
         let (gone, typed) = match last.filter(|(joined, _)| before.ends_with(joined.as_str())) {
             Some((joined, original)) => (joined, original),
             None => {
-                let Some(second) = text::current_word(&before).filter(|w| before.ends_with(*w))
-                else {
+                let Some(pair) = self.sandhi_pair(&sandhi, &before) else {
                     return Vec::new();
                 };
-                let rest = &before[..before.len() - second.len()];
-                let Some(rest) = rest.strip_suffix(' ') else {
-                    return Vec::new();
-                };
-                let Some(first) = text::current_word(rest).filter(|w| rest.ends_with(*w)) else {
-                    return Vec::new();
-                };
-                let Some(joined) = sandhi.join(first, second) else {
-                    return Vec::new();
-                };
-                let original = format!("{first} {second}");
-                self.sandhi_last = Some((joined.clone(), original.clone()));
-                (original, joined)
+                self.sandhi_last = Some((pair.1.clone(), pair.0.clone()));
+                pair
             }
         };
         self.preview = None;
@@ -431,6 +655,7 @@ impl Engine {
             InflectKind::Cell(cell) => return self.paradigm_key(Some(cell)),
             InflectKind::Switch => return self.paradigm_key(None),
             InflectKind::Join => return self.sandhi_join(),
+            InflectKind::Agree => return self.agree(),
             _ => {}
         }
         self.preview = None;
@@ -493,7 +718,8 @@ impl Engine {
                 let space = if inflect.separate { " " } else { "" };
                 out.push(Action::Commit(format!("{space}{}", inflect.add)));
             }
-            InflectKind::Cell(_) | InflectKind::Switch | InflectKind::Join => {}
+            InflectKind::Cell(_) | InflectKind::Switch | InflectKind::Join | InflectKind::Agree => {
+            }
         }
         out
     }

@@ -58,6 +58,7 @@ pub struct Layout {
     pub script: String,
     pub direction: TextDirection,
     pub swipe_allowed: bool,
+    pub centred_wheel: bool,
     pub visible_virama: bool,
     pub backspace: BackspaceMode,
     pub backspace_modes: Vec<BackspaceMode>,
@@ -146,6 +147,7 @@ pub struct Inflection {
     pub classes: Vec<InflectionClass>,
     pub keys: Vec<(String, Inflect)>,
     pub sandhi: Option<crate::sandhi::Sandhi>,
+    pub agreement: Option<crate::agreement::Agreement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +168,7 @@ pub enum InflectKind {
     Cell(usize),
     Switch,
     Join,
+    Agree,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +301,7 @@ pub enum WordRole {
     Affixes,
     Morphology,
     Stems,
+    Agreement,
 }
 
 impl WordRole {
@@ -309,6 +313,7 @@ impl WordRole {
             "affixes" => Some(Self::Affixes),
             "morphology" => Some(Self::Morphology),
             "stems" => Some(Self::Stems),
+            "agreement" => Some(Self::Agreement),
             _ => None,
         }
     }

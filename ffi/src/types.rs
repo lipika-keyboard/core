@@ -55,6 +55,7 @@ pub const LP_EVENT_CONVERSION_RESIZE: u32 = 20;
 pub const LP_EVENT_CONTEXT_AFTER: u32 = 21;
 pub const LP_EVENT_REMOVE_STRAY_SPACE: u32 = 22;
 pub const LP_EVENT_RESET_SCREEN: u32 = 23;
+pub const LP_EVENT_AGREE: u32 = 24;
 
 pub const LP_PHYS_CODE: u32 = 0;
 pub const LP_PHYS_CHAR: u32 = 1;
@@ -90,6 +91,7 @@ pub const LP_ACTION_EDITOR_ACTION: u32 = 14;
 pub const LP_ACTION_CURSOR_LEFT: u32 = 15;
 pub const LP_ACTION_CURSOR_RIGHT: u32 = 16;
 pub const LP_ACTION_DELETE_SPACE: u32 = 17;
+pub const LP_ACTION_REPLACE_AFTER: u32 = 18;
 
 pub const LP_COMPASS_NONE: i32 = -1;
 
@@ -365,6 +367,7 @@ pub(crate) unsafe fn event(e: &LpEvent) -> Result<Event, Bad> {
         },
         LP_EVENT_REMOVE_STRAY_SPACE => Event::RemoveStraySpace,
         LP_EVENT_RESET_SCREEN => Event::ResetScreen,
+        LP_EVENT_AGREE => Event::Agree,
         LP_EVENT_PICK_SUGGESTION => Event::PickSuggestion {
             index: small(e.index, "index")?,
             t: e.t,
@@ -485,6 +488,10 @@ pub(crate) fn action(a: &Action) -> LpAction {
         Action::DeleteSpace { between, after } => {
             (out.kind, out.text) = (LP_ACTION_DELETE_SPACE, LpStr::of(between.as_bytes()));
             out.at = u64::from(*after);
+        }
+        Action::ReplaceAfter { gone, text } => {
+            (out.kind, out.text) = (LP_ACTION_REPLACE_AFTER, LpStr::of(text.as_bytes()));
+            out.at = gone.encode_utf16().count() as u64;
         }
     }
     out

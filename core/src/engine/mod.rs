@@ -232,6 +232,7 @@ pub enum Event {
         after_cursor: String,
     },
     RemoveStraySpace,
+    Agree,
     ResetScreen,
     PickSuggestion {
         index: u8,
@@ -290,6 +291,7 @@ pub enum Action {
     CursorLeft,
     CursorRight,
     DeleteSpace { between: String, after: bool },
+    ReplaceAfter { gone: String, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -361,6 +363,9 @@ pub struct Engine {
     inflected: Option<(String, String)>,
     paradigm_choice: Option<(String, usize)>,
     sandhi_last: Option<(String, String)>,
+    agree_last: Option<[String; 4]>,
+    agree_open: bool,
+    agree_applied: bool,
     marks: crate::marks::Marks,
     locked: bool,
     preview: Option<ActivePreview>,
@@ -480,6 +485,9 @@ impl Engine {
             inflected: None,
             paradigm_choice: None,
             sandhi_last: None,
+            agree_last: None,
+            agree_open: false,
+            agree_applied: false,
             marks: crate::marks::Marks::load(),
             locked: false,
             preview: None,
@@ -536,6 +544,7 @@ impl Engine {
             conversion: self.conversion_state(),
             stray: self.stray_state(),
             paradigm: self.paradigm_state(),
+            agreement: self.layout().inflection.agreement.is_some(),
             quote_labels: ["'", "\""]
                 .iter()
                 .map(|k| (k.to_string(), self.next_quote(k)))
@@ -745,6 +754,7 @@ impl Engine {
             Event::Context { .. }
                 | Event::ContextAfter { .. }
                 | Event::RemoveStraySpace
+                | Event::Agree
                 | Event::ResetScreen
                 | Event::PickSuggestion { .. }
                 | Event::SetGeometry { .. }
@@ -766,6 +776,7 @@ impl Engine {
                 Event::Context { .. }
                     | Event::ContextAfter { .. }
                     | Event::RemoveStraySpace
+                    | Event::Agree
                     | Event::ResetScreen
                     | Event::PickSuggestion { .. }
                     | Event::SetGeometry { .. }
@@ -1506,6 +1517,13 @@ impl Engine {
                 }
             }
             Event::RemoveStraySpace => self.remove_stray_space(),
+            Event::Agree => {
+                let mut out = self.agree();
+                if !out.is_empty() {
+                    out.push(Action::StateChanged);
+                }
+                out
+            }
             Event::ResetScreen => {
                 let mut out = self.reset_layout_state();
                 self.emoji_view = None;
@@ -1542,6 +1560,9 @@ impl Engine {
 
     fn candidates(&self) -> Vec<suggest::Candidate> {
         if let Some(list) = self.choice_candidates() {
+            return list;
+        }
+        if let Some(list) = self.agree_candidates() {
             return list;
         }
         if self.field.purpose == FieldPurpose::Password {
@@ -1665,6 +1686,9 @@ impl Engine {
         }
         if chosen.kind == SuggestionKind::DeleteChoice {
             return self.pick_choice(chosen);
+        }
+        if chosen.kind == SuggestionKind::Agreement {
+            return self.pick_agreement(usize::from(index));
         }
         let mut actions = Vec::new();
         if !chosen.delete.is_empty() {
@@ -1833,6 +1857,16 @@ impl Engine {
     }
 
     fn mirror(&mut self, actions: &[Action]) {
+        if actions
+            .iter()
+            .any(|a| matches!(a, Action::Commit(_) | Action::DeleteBefore(_)))
+        {
+            if self.agree_applied {
+                self.agree_applied = false;
+            } else {
+                self.agree_open = false;
+            }
+        }
         for action in actions {
             match action {
                 Action::Commit(text) => {

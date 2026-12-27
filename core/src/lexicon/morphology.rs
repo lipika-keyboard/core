@@ -38,6 +38,10 @@ use crate::text;
 
 const MAX_CHAIN: usize = 4;
 const NO_FORM: &str = "-";
+const MAX_PREFIXES: usize = 2;
+
+type Prefix = (Vec<String>, Vec<(String, String)>);
+type Found = (usize, String, Option<usize>, Vec<(usize, String)>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Morphology {
@@ -48,6 +52,10 @@ pub struct Morphology {
     stems: BTreeMap<String, Vec<usize>>,
     paradigms: Vec<(String, Vec<String>)>,
     switch: Vec<Option<usize>>,
+    prefixed: Vec<bool>,
+    genders: Vec<Option<String>>,
+    persons: Vec<usize>,
+    prefixes: Vec<Prefix>,
     suffixes: Vec<String>,
     obliques: BTreeMap<String, String>,
     terminals: Vec<String>,
@@ -100,6 +108,16 @@ impl Morphology {
             let nominal = t.get("nominal").and_then(Value::as_bool).unwrap_or(false);
             let at = out.names.len();
             out.names.push((name.to_string(), nominal));
+            out.prefixed
+                .push(t.get("prefixed").and_then(Value::as_bool).unwrap_or(false));
+            out.genders
+                .push(t.get("gender").and_then(Value::as_str).map(str::to_string));
+            out.persons.push(
+                t.get("person")
+                    .and_then(Value::as_integer)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0),
+            );
             out.paradigms.push((String::new(), Vec::new()));
             switch_names.push(t.get("switch").and_then(Value::as_str).map(str::to_string));
             index.insert(name.to_string(), at);
@@ -133,6 +151,35 @@ impl Morphology {
             .iter()
             .map(|n| n.as_ref().and_then(|n| index.get(n).copied()))
             .collect();
+        for prefix in root
+            .get("prefix")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(t) = prefix.as_table() else {
+                return Err(invalid("prefix"));
+            };
+            let forms = strings(t.get("forms"));
+            if forms.is_empty() {
+                return Err(invalid("prefix"));
+            }
+            let mut joins = Vec::new();
+            for pair in t
+                .get("joins")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let parts = strings(Some(pair));
+                let [from, to] = parts.as_slice() else {
+                    return Err(invalid("prefix"));
+                };
+                joins.push((from.clone(), to.clone()));
+            }
+            joins.sort_by_key(|(from, _)| std::cmp::Reverse(from.chars().count()));
+            out.prefixes.push((forms, joins));
+        }
         if let Some(stems) = root.get("stems").and_then(Value::as_table) {
             for (stem, list) in stems {
                 let ids: Vec<usize> = strings(Some(list))
@@ -167,7 +214,8 @@ impl Morphology {
                 InflectKind::Oblique
                 | InflectKind::Cell(_)
                 | InflectKind::Switch
-                | InflectKind::Join => {}
+                | InflectKind::Join
+                | InflectKind::Agree => {}
             }
         }
     }
@@ -273,7 +321,11 @@ impl Morphology {
         out
     }
 
-    fn find(&self, word: &str, only: Option<usize>) -> Option<(usize, String, Option<usize>)> {
+    fn find(
+        &self,
+        word: &str,
+        allow: &dyn Fn(usize) -> bool,
+    ) -> Option<(usize, String, Option<usize>)> {
         let cuts: Vec<usize> = word
             .char_indices()
             .map(|(i, _)| i)
@@ -289,7 +341,7 @@ impl Morphology {
             };
             let shorter = word.len() - cut;
             for (rank, &class) in classes.iter().enumerate() {
-                if only.is_some_and(|o| o != class) {
+                if !allow(class) {
                     continue;
                 }
                 let (lemma_end, cells) = &self.paradigms[class];
@@ -317,31 +369,87 @@ impl Morphology {
         Some((class, stem.to_string(), cell))
     }
 
-    fn found(&self, word: &str, chosen: Option<usize>) -> Option<(usize, String, Option<usize>)> {
-        let word = text::nfc(word);
-        chosen
-            .and_then(|c| self.find(&word, Some(c)))
-            .or_else(|| self.find(&word, None))
+    fn unprefix(&self, word: &str, allow: &dyn Fn(usize) -> bool, depth: usize) -> Option<Found> {
+        if depth == 0 {
+            return None;
+        }
+        let mut tries: Vec<(usize, String, usize, &String)> = Vec::new();
+        for (at, (forms, joins)) in self.prefixes.iter().enumerate() {
+            for form in forms {
+                if let Some(rest) = word.strip_prefix(form.as_str()) {
+                    tries.push((form.len(), rest.to_string(), at, form));
+                }
+            }
+            for (from, to) in joins {
+                if let Some(rest) = word.strip_prefix(to.as_str()) {
+                    tries.push((to.len(), format!("{from}{rest}"), at, &forms[0]));
+                }
+            }
+        }
+        tries.sort_by_key(|t| std::cmp::Reverse(t.0));
+        let open = |class: usize| self.prefixed[class] && allow(class);
+        for (_, rest, at, plain) in tries {
+            if text::base_letters(&rest) < 2 {
+                continue;
+            }
+            if let Some((class, stem, cell)) = self.find(&rest, &open) {
+                return Some((class, stem, cell, vec![(at, plain.clone())]));
+            }
+            if let Some((class, stem, cell, mut outer)) = self.unprefix(&rest, allow, depth - 1) {
+                outer.insert(0, (at, plain.clone()));
+                return Some((class, stem, cell, outer));
+            }
+        }
+        None
     }
 
-    fn form(&self, stem: &str, class: usize, cell: usize) -> String {
+    fn found(&self, word: &str, chosen: Option<usize>) -> Option<Found> {
+        let word = text::nfc(word);
+        let attempt = |allow: &dyn Fn(usize) -> bool| {
+            self.find(&word, allow)
+                .map(|(class, stem, cell)| (class, stem, cell, Vec::new()))
+                .or_else(|| self.unprefix(&word, allow, MAX_PREFIXES))
+        };
+        chosen
+            .and_then(|c| attempt(&|k| k == c))
+            .or_else(|| attempt(&|_| true))
+    }
+
+    fn attach(&self, form: String, prefixes: &[(usize, String)]) -> String {
+        let mut out = form;
+        for (at, plain) in prefixes.iter().rev() {
+            let joins = &self.prefixes[*at].1;
+            out = match joins
+                .iter()
+                .find(|(from, _)| out.starts_with(from.as_str()))
+            {
+                Some((from, to)) => format!("{to}{}", &out[from.len()..]),
+                None => format!("{plain}{out}"),
+            };
+        }
+        out
+    }
+
+    fn form(&self, stem: &str, class: usize, cell: usize, prefixes: &[(usize, String)]) -> String {
         match self.paradigms[class].1.get(cell) {
-            Some(c) if c != NO_FORM => format!("{stem}{c}"),
+            Some(c) if c != NO_FORM => self.attach(format!("{stem}{c}"), prefixes),
             _ => String::new(),
         }
     }
 
     pub fn paradigm(&self, word: &str, chosen: Option<usize>) -> Option<(usize, Vec<String>)> {
-        let (class, stem, _) = self.found(word, chosen)?;
+        let (class, stem, _, prefixes) = self.found(word, chosen)?;
         let count = self.paradigms[class].1.len();
         Some((
             class,
-            (0..count).map(|i| self.form(&stem, class, i)).collect(),
+            (0..count)
+                .map(|i| self.form(&stem, class, i, &prefixes))
+                .collect(),
         ))
     }
 
     pub fn switched(&self, word: &str, chosen: Option<usize>) -> Option<(usize, String)> {
-        let (class, stem, cell) = self.found(word, chosen)?;
+        let (class, stem, cell, prefixes) = self.found(word, chosen)?;
         let listed = self.stems.get(&stem)?;
         let mut next = self.switch.get(class).copied().flatten()?;
         for _ in 0..self.switch.len() {
@@ -350,14 +458,96 @@ impl Morphology {
             }
             if listed.contains(&next) {
                 let form = cell
-                    .map(|i| self.form(&stem, next, i))
+                    .map(|i| self.form(&stem, next, i, &prefixes))
                     .filter(|f| !f.is_empty())
-                    .unwrap_or_else(|| format!("{stem}{}", self.paradigms[next].0));
+                    .unwrap_or_else(|| {
+                        self.attach(format!("{stem}{}", self.paradigms[next].0), &prefixes)
+                    });
                 return Some((next, form));
             }
             next = self.switch.get(next).copied().flatten()?;
         }
         None
+    }
+
+    fn regendered(&self, found: &Found, gender: &str) -> Option<String> {
+        let (class, stem, cell, prefixes) = found;
+        let cell = (*cell)?;
+        let listed = self.stems.get(stem)?;
+        let mut next = self.switch.get(*class).copied().flatten()?;
+        for _ in 0..self.switch.len() {
+            if next == *class {
+                return None;
+            }
+            if listed.contains(&next) && self.genders[next].as_deref() == Some(gender) {
+                let form = self.form(stem, next, cell, prefixes);
+                return (!form.is_empty()).then_some(form);
+            }
+            next = self.switch.get(next).copied().flatten()?;
+        }
+        None
+    }
+
+    fn cell_of(&self, found: &Found, word: &str) -> Option<usize> {
+        if found.2.is_some() || !found.3.is_empty() {
+            return found.2;
+        }
+        let word = text::nfc(word);
+        let tail = word.strip_prefix(found.1.as_str())?;
+        self.paradigms[found.0].1.iter().position(|c| c == tail)
+    }
+
+    pub fn agree(
+        &self,
+        words: &[String],
+        head: usize,
+        conf: &crate::agreement::Paradigm,
+    ) -> Vec<(usize, String)> {
+        let Some(found) = words.get(head).and_then(|w| self.found(w, None)) else {
+            return Vec::new();
+        };
+        let Some(cell) = &self.cell_of(&found, &words[head]) else {
+            return Vec::new();
+        };
+        let class = &found.0;
+        if *cell >= conf.nominal {
+            return Vec::new();
+        }
+        let gender = self.genders[*class].clone();
+        let subject = conf.subject.iter().position(|c| c == cell);
+        let person = self.persons[*class];
+        let mut out = Vec::new();
+        for (i, word) in words.iter().enumerate() {
+            if i == head {
+                continue;
+            }
+            let Some(mut other) = self.found(word, None) else {
+                continue;
+            };
+            let Some(k) = self.cell_of(&other, word) else {
+                continue;
+            };
+            other.2 = Some(k);
+            let new = if k == *cell {
+                match (&gender, &self.genders[other.0]) {
+                    (Some(g), Some(h)) if g != h => self.regendered(&other, g),
+                    _ => None,
+                }
+            } else if k >= conf.verbs && conf.block > 0 {
+                subject.and_then(|n| {
+                    let block = (k - conf.verbs) / conf.block;
+                    let target = conf.verbs + block * conf.block + person * conf.numbers + n;
+                    let form = self.form(&other.1, other.0, target, &other.3);
+                    (!form.is_empty()).then_some(form)
+                })
+            } else {
+                None
+            };
+            if let Some(new) = new.filter(|n| text::nfc(n) != text::nfc(word)) {
+                out.push((i, new));
+            }
+        }
+        out
     }
 
     pub fn lemma(&self, word: &str) -> Option<Lemma> {

@@ -103,6 +103,7 @@ pub fn state(s: &State) -> Value {
                 SuggestionKind::NextWord => "next_word",
                 SuggestionKind::Conversion => "conversion",
                 SuggestionKind::DeleteChoice => "delete_choice",
+                SuggestionKind::Agreement => "agreement",
             };
             json!({ "text": g.text, "kind": kind })
         })
@@ -116,6 +117,7 @@ pub fn state(s: &State) -> Value {
         "suggestions": suggestions,
         "emoji_enabled": s.emoji_enabled,
         "layout_count": s.layout_count,
+        "agreement": s.agreement,
         "stray": s.stray.as_ref().map(|t| json!({ "kind": t.kind, "count": t.count, "count_label": t.count_label })),
         "paradigm": s.paradigm,
         "quote_labels": s
@@ -411,5 +413,6 @@ fn role_name(r: WordRole) -> &'static str {
         WordRole::Affixes => "affixes",
         WordRole::Morphology => "morphology",
         WordRole::Stems => "stems",
+        WordRole::Agreement => "agreement",
     }
 }

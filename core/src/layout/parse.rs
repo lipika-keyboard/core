@@ -66,6 +66,7 @@ const TOP_FIELDS: &[&str] = &[
     "ipa",
     "inflection",
     "sandhi",
+    "agreement",
     "word_final",
     "prebase",
     "modify",
@@ -109,6 +110,7 @@ const LAYOUT_FIELDS: &[&str] = &[
     "script",
     "direction",
     "swipe_allowed",
+    "moved_wheel",
     "backspace",
     "virama",
     "word_sources",
@@ -221,6 +223,7 @@ pub fn parse_layout(bytes: &[u8]) -> Result<Parsed<Layout>, Vec<Message>> {
         script: header.script,
         direction,
         swipe_allowed: header.swipe_allowed,
+        centred_wheel: header.centred_wheel,
         visible_virama: header.visible_virama,
         backspace: header.backspace.unwrap_or(backspace_modes[0]),
         backspace_modes,
@@ -371,6 +374,7 @@ struct Header {
     script: String,
     direction: Option<TextDirection>,
     swipe_allowed: bool,
+    centred_wheel: bool,
     backspace: Option<BackspaceMode>,
     visible_virama: bool,
     word_sources: Vec<WordSource>,
@@ -424,6 +428,11 @@ impl Parser {
         h.direction = opt_enum(t, "direction", b, &mut self.d, TextDirection::named);
         let swipe = opt_bool(t, "swipe_allowed", b, &mut self.d);
         h.swipe_allowed = swipe.unwrap_or(false);
+        match opt_str(t, "moved_wheel", b, &mut self.d).as_deref() {
+            None | Some("corner") => {}
+            Some("centre") => h.centred_wheel = true,
+            Some(other) => self.d.error(invalid_value(join(b, "moved_wheel"), other)),
+        }
         h.backspace = opt_enum(t, "backspace", b, &mut self.d, BackspaceMode::named);
         match opt_str(t, "virama", b, &mut self.d) {
             Some(v) if v == VISIBLE_VIRAMA => h.visible_virama = true,
@@ -707,7 +716,178 @@ impl Parser {
         }
     }
 
+    fn rows(&mut self, t: &Table, field: &str, base: &str) -> Vec<Vec<String>> {
+        let path = join(base, field);
+        let mut out = Vec::new();
+        for (i, v) in opt_array(t, field, base, &mut self.d)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let item = index(&path, i);
+            let Value::Array(parts) = v else {
+                self.d.error(invalid_type(item, "array"));
+                continue;
+            };
+            out.push(self.strings(parts, &item).iter().map(|s| nfc(s)).collect());
+        }
+        out
+    }
+
+    fn agreement(&mut self, root: &Table) -> (Option<crate::agreement::Agreement>, Option<String>) {
+        let Some(t) = opt_table(root, "agreement", "", &mut self.d) else {
+            return (None, None);
+        };
+        let base = "agreement";
+        check_fields(
+            t,
+            base,
+            &[&[
+                "key",
+                "values",
+                "words",
+                "genitives",
+                "suffixes",
+                "endings",
+                "agents",
+                "breaks",
+                "verb_endings",
+                "perfective",
+                "nonfinal",
+                "split_agents",
+                "postpositions",
+                "order",
+                "subject",
+                "nominal",
+                "verbs",
+                "block",
+                "numbers",
+                "fixed_before",
+            ]],
+            &mut self.d,
+        );
+        let label = opt_str(t, "key", base, &mut self.d).map(|l| nfc(&l));
+        let list = |p: &mut Self, field: &str| -> Vec<String> {
+            let path = join(base, field);
+            let items = opt_array(t, field, base, &mut p.d)
+                .cloned()
+                .unwrap_or_default();
+            p.strings(&items, &path).iter().map(|s| nfc(s)).collect()
+        };
+        let values = list(self, "values");
+        let agents = list(self, "agents");
+        let breaks = list(self, "breaks");
+        let postpositions = list(self, "postpositions");
+        let split_agents = list(self, "split_agents");
+        let fixed_before = list(self, "fixed_before");
+        let verb_endings = self.rows(t, "verb_endings", base);
+        let nonfinal: Vec<(String, String)> = self
+            .rows(t, "nonfinal", base)
+            .into_iter()
+            .filter_map(|r| match r.as_slice() {
+                [from, to] => Some((from.clone(), to.clone())),
+                _ => None,
+            })
+            .collect();
+        let perfective: Vec<usize> = opt_array(t, "perfective", base, &mut self.d)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|v| v.as_integer().and_then(|n| usize::try_from(n).ok()))
+            .filter(|&n| n > 0)
+            .map(|n| n - 1)
+            .collect();
+        let verb_first = match opt_str(t, "order", base, &mut self.d).as_deref() {
+            None | Some("sov") => false,
+            Some("svo") => true,
+            Some(other) => {
+                self.d.error(invalid_value(join(base, "order"), other));
+                false
+            }
+        };
+        let number = |p: &mut Self, field: &str| {
+            opt_int(t, field, base, &mut p.d).and_then(|n| usize::try_from(n).ok())
+        };
+        let subject: Vec<usize> = opt_array(t, "subject", base, &mut self.d)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|v| v.as_integer().and_then(|n| usize::try_from(n).ok()))
+            .filter(|&n| n > 0)
+            .map(|n| n - 1)
+            .collect();
+        let paradigm = match (
+            number(self, "nominal"),
+            number(self, "verbs"),
+            number(self, "block"),
+            number(self, "numbers"),
+        ) {
+            (Some(nominal), Some(verbs), Some(block), Some(numbers))
+                if verbs > 0 && numbers > 0 =>
+            {
+                Some(crate::agreement::Paradigm {
+                    subject,
+                    nominal,
+                    verbs: verbs - 1,
+                    block,
+                    numbers,
+                })
+            }
+            _ => None,
+        };
+        let words = self.rows(t, "words", base);
+        let genitives = self.rows(t, "genitives", base);
+        let suffixes = self.rows(t, "suffixes", base);
+        let endings = self.rows(t, "endings", base);
+        for (field, rows) in [
+            ("words", &words),
+            ("genitives", &genitives),
+            ("suffixes", &suffixes),
+            ("endings", &endings),
+            ("verb_endings", &verb_endings),
+        ] {
+            for (i, row) in rows.iter().enumerate() {
+                if row.len() != values.len() {
+                    self.d
+                        .error(invalid_value(index(&join(base, field), i), &row.join(",")));
+                }
+            }
+        }
+        let agreement = crate::agreement::Agreement {
+            values,
+            words,
+            genitives,
+            suffixes,
+            endings,
+            verb_endings,
+            perfective,
+            nonfinal,
+            split_agents,
+            agents,
+            breaks,
+            postpositions,
+            verb_first,
+            fixed_before,
+            paradigm,
+        };
+        (Some(agreement), label)
+    }
+
     fn inflection(&mut self, root: &Table) -> Inflection {
+        let (agreement, agree_label) = self.agreement(root);
+        let agree_key = agree_label.map(|label| {
+            (
+                "agree".to_string(),
+                Inflect {
+                    kind: InflectKind::Agree,
+                    add: label,
+                    replaces: Vec::new(),
+                    oblique: None,
+                    separate: false,
+                },
+            )
+        });
         let (sandhi, sandhi_key) = self.sandhi(root);
         let join_key = sandhi_key.map(|label| {
             (
@@ -723,8 +903,9 @@ impl Parser {
         });
         let Some(t) = opt_table(root, "inflection", "", &mut self.d) else {
             return Inflection {
-                keys: join_key.into_iter().collect(),
+                keys: join_key.into_iter().chain(agree_key).collect(),
                 sandhi,
+                agreement,
                 ..Inflection::default()
             };
         };
@@ -756,11 +937,13 @@ impl Parser {
         }
         let mut keys = self.inflect_keys(t, base);
         keys.extend(join_key);
+        keys.extend(agree_key);
         Inflection {
             affixes,
             classes,
             keys,
             sandhi,
+            agreement,
         }
     }
 
@@ -936,9 +1119,10 @@ impl Parser {
                 InflectKind::Oblique if text::starts_with_mark(&inflect.add) => {
                     format!("{DOTTED_CIRCLE}{}", inflect.add)
                 }
-                InflectKind::Cell(_) | InflectKind::Switch | InflectKind::Join => {
-                    inflect.add.clone()
-                }
+                InflectKind::Cell(_)
+                | InflectKind::Switch
+                | InflectKind::Join
+                | InflectKind::Agree => inflect.add.clone(),
                 _ => id.clone(),
             };
             let def = KeyDef {

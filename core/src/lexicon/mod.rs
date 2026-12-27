@@ -50,6 +50,9 @@ const MAX_CUT: usize = 4;
 const STEMS_PER_CUT: usize = 32;
 const FORMS_PER_STEM: usize = 8;
 
+const LISTED: &str = "*";
+const VERB: &str = "v";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Form {
     pub form: String,
@@ -79,6 +82,7 @@ pub struct Lexicon {
     morphology: Option<morphology::Morphology>,
     stems: BTreeMap<String, String>,
     roots_of: BTreeMap<String, String>,
+    agreement: BTreeMap<String, Vec<String>>,
 }
 
 impl Lexicon {
@@ -169,6 +173,39 @@ impl Lexicon {
         self.morphology.as_ref()?.switched(word, chosen)
     }
 
+    pub fn paradigm_agreement(
+        &self,
+        words: &[String],
+        head: usize,
+        conf: &crate::agreement::Paradigm,
+    ) -> Vec<(usize, String)> {
+        self.morphology
+            .as_ref()
+            .map(|m| m.agree(words, head, conf))
+            .unwrap_or_default()
+    }
+
+    pub fn agreement_values(&self, word: &str) -> Vec<String> {
+        self.agreement
+            .get(word)
+            .map(|v| {
+                v.iter()
+                    .filter(|x| *x != LISTED && *x != VERB)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn agreement_listed(&self, word: &str) -> Option<bool> {
+        let values = self.agreement.get(word)?;
+        if values.iter().any(|x| x == VERB) {
+            Some(true)
+        } else {
+            values.iter().any(|x| x == LISTED).then_some(false)
+        }
+    }
+
     pub fn inflecting_stem(&self, root: &str) -> Option<&str> {
         self.stems.get(&text::nfc(root)).map(String::as_str)
     }
@@ -225,6 +262,24 @@ impl Lexicon {
         role: WordRole,
         bytes: &[u8],
     ) -> Result<(), Vec<Message>> {
+        if role == WordRole::Agreement {
+            let source = read::unpack(bytes)?;
+            for (i, line) in source.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Some((form, value)) = line.split_once('\t') else {
+                    return Err(vec![Message::new(crate::message::ids::WORD_SOURCE_SYNTAX)
+                        .arg("format", "tsv")
+                        .arg("line", i + 1)]);
+                };
+                self.agreement
+                    .entry(text::nfc(form.trim()))
+                    .or_default()
+                    .push(value.trim().to_string());
+            }
+            return Ok(());
+        }
         if role == WordRole::Stems {
             let source = read::unpack(bytes)?;
             for (i, line) in source.lines().enumerate() {
@@ -315,7 +370,7 @@ impl Lexicon {
                     }
                 }
             }
-            WordRole::Affixes | WordRole::Morphology | WordRole::Stems => {}
+            WordRole::Affixes | WordRole::Morphology | WordRole::Stems | WordRole::Agreement => {}
             WordRole::Ngrams => {
                 let pairs: Vec<(String, u64)> =
                     entries.into_iter().map(|(e, f, _)| (e, f)).collect();

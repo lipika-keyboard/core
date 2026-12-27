@@ -225,4 +225,21 @@ fn a_final_long_vowel_shortens_when_the_root_inflects() {
 fn sanskrit_stems_keep_their_long_vowel() {
     assert_eq!(after("दीप", &["inflections", "+ा", "+ला"]), "दीपाला");
     assert_eq!(after("गीत", &["inflections", "+ा", "+त"]), "गीतात");
+    assert_eq!(after("द्वीप", &["inflections", "+ा", "+ला"]), "द्वीपाला");
+}
+
+#[test]
+fn exceptional_nouns_take_their_written_stem() {
+    assert_eq!(after("माणूस", &["inflections", "+ा", "+ला"]), "माणसाला");
+    assert_eq!(after("अमूक", &["inflections", "+ा", "+ला"]), "अमक्याला");
+    assert_eq!(after("पाटील", &["inflections", "+ा", "+चा"]), "पाटलाचा");
+    assert_eq!(after("लसूण", &["inflections", "+ा", "+ची"]), "लसणाची");
+    assert_eq!(after("तांदूळ", &["inflections", "+ा", "+चा"]), "तांदळाचा");
+}
+
+#[test]
+fn only_the_last_syllable_shortens_and_loanwords_stay() {
+    assert_eq!(after("श्रीफळ", &["inflections", "+ा", "+ला"]), "श्रीफळाला");
+    assert_eq!(after("मीटर", &["inflections", "+ला"]), "मीटरला");
+    assert_eq!(after("स्वरूप", &["inflections", "+ा", "+ला"]), "स्वरूपाला");
 }

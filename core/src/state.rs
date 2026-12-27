@@ -44,6 +44,7 @@ pub struct State {
     pub conversion: Option<ConversionState>,
     pub quote_labels: Vec<(String, String)>,
     pub paradigm: Vec<String>,
+    pub agreement: bool,
     pub stray: Option<StrayState>,
 }
 
@@ -132,4 +133,5 @@ pub enum SuggestionKind {
     NextWord,
     Conversion,
     DeleteChoice,
+    Agreement,
 }
